@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""cmt - commit messages from your git changes, written by an LLM.
+
+Works with any OpenAI-compatible endpoint: Ollama, LM Studio, oMLX, llama.cpp,
+vLLM, OpenAI and others. Uses only the Python standard library.
+
+  cmt              print 3 variants for staged changes
+  cmt -n 5         print 5 variants
+  cmt -a           use all changes against HEAD, not only staged ones
+  cmt -c           pick a variant and run `git commit -e`
+  cmt -p openai    use another provider from the config
+
+Config: $XDG_CONFIG_HOME/cmt/config.json (default ~/.config/cmt/config.json).
+See examples/config.json in the repository.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+__version__ = "0.1.0"
+
+# Every provider is an OpenAI-compatible /chat/completions endpoint.
+# Add your own in the config file; these are only starting points.
+PROVIDERS = {
+    "ollama": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen3",
+    },
+    "lmstudio": {
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model": "local-model",
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "api_key_env": "OPENAI_API_KEY",
+    },
+}
+DEFAULTS = {"provider": "ollama", "lang": "English", "max_diff_chars": 24000}
+
+# Never sent to the model: noise (lock files, generated code) and likely secrets.
+EXCLUDES = [
+    "*.lock", "package-lock.json", "pnpm-lock.yaml", "go.sum",
+    "*.min.js", "*.min.css", "*.map", "*.svg",
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
+]
+
+
+class CmtError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "cmt", "config.json")
+
+
+def load_config(path=None, environ=None):
+    environ = os.environ if environ is None else environ
+    path = path or config_path()
+    cfg = dict(DEFAULTS)
+    cfg["providers"] = {k: dict(v) for k, v in PROVIDERS.items()}
+    cfg["exclude"] = list(EXCLUDES)
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                user = json.load(f)
+        except (OSError, ValueError) as e:
+            raise CmtError("bad config %s: %s" % (path, e))
+        if not isinstance(user, dict):
+            raise CmtError("bad config %s: expected a JSON object" % path)
+        for name, p in (user.get("providers") or {}).items():
+            cfg["providers"].setdefault(name, {}).update(p)
+        cfg["exclude"] += list(user.get("exclude") or [])
+        for key in DEFAULTS:
+            if key in user:
+                cfg[key] = user[key]
+    cfg["provider"] = environ.get("CMT_PROVIDER") or cfg["provider"]
+    cfg["lang"] = environ.get("CMT_LANG") or cfg["lang"]
+    return cfg
+
+
+def git(*args, check=True):
+    try:
+        r = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+    except FileNotFoundError:
+        raise CmtError("git is not installed")
+    if check and r.returncode != 0:
+        raise CmtError(r.stderr.strip() or "git %s failed" % args[0])
+    return r.stdout
+
+
+def collect_changes(use_all, exclude, max_chars):
+    base = ["diff", "HEAD"] if use_all else ["diff", "--staged"]
+    stat = git(*base, "--stat")
+    if not stat.strip():
+        raise CmtError("no changes against HEAD" if use_all
+                       else "no staged changes (run `git add`, or use -a)", 2)
+    specs = [":(exclude,glob)**/" + p for p in exclude]
+    diff = git(*base, "--no-color", "--no-ext-diff", "-U2", "--", ".", *specs)
+    if len(diff) > max_chars:
+        diff = diff[:max_chars] + "\n[diff truncated]\n"
+    log = git("log", "-8", "--pretty=%s", check=False)  # fails in an empty repo
+    return stat, diff, log
+
+
+def build_messages(stat, diff, log, n, lang):
+    system = (
+        "You write git commit messages. Reply with exactly %d alternative commit "
+        "subject lines, one per line, nothing else: no numbering, no quotes, no "
+        "explanations. Each line: imperative mood, at most 72 characters, no "
+        "trailing period. Follow the style of the recent commits if they have a "
+        "clear convention (for example Conventional Commits); otherwise use "
+        "Conventional Commits. Write in %s." % (n, lang)
+    )
+    user = "Recent commits:\n%s\nChanged files:\n%s\nDiff:\n%s" % (
+        log or "(none)\n", stat, diff)
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def ask(provider, messages, environ=None):
+    environ = os.environ if environ is None else environ
+    if not provider.get("base_url") or not provider.get("model"):
+        raise CmtError("provider needs both base_url and model")
+    url = provider["base_url"].rstrip("/") + "/chat/completions"
+    body = json.dumps({
+        "model": provider["model"],
+        "messages": messages,
+        "temperature": provider.get("temperature", 0.4),
+        "max_tokens": provider.get("max_tokens", 3000),  # room for thinking models
+        "stream": False,
+    }).encode()
+    headers = {"Content-Type": "application/json"}
+    key = provider.get("api_key") or environ.get(provider.get("api_key_env") or "", "")
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(url, data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=float(provider.get("timeout", 150))) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        raise CmtError("%s answered HTTP %d: %s" % (url, e.code, detail))
+    except (urllib.error.URLError, OSError) as e:
+        raise CmtError("cannot reach %s: %s" % (url, getattr(e, "reason", e)))
+    except ValueError:
+        raise CmtError("%s returned a non-JSON answer" % url)
+    try:
+        return data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise CmtError("unexpected answer: %s" % json.dumps(data)[:300])
+
+
+def parse_variants(text, n):
+    """Turn a model answer into at most n clean, unique subject lines."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = text.split("</think>")[-1]  # reasoning block without an opening tag
+    out = []
+    for line in text.splitlines():
+        line = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", line).strip()
+        if line.startswith("```"):
+            continue
+        line = line.strip("`\"' ").strip()
+        if line and line not in out:
+            out.append(line)
+    return out[:n]
+
+
+def run(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="cmt", description="Commit messages from your git changes, written by an LLM.")
+    ap.add_argument("-n", type=int, default=3, metavar="N", help="number of variants (default 3)")
+    ap.add_argument("-p", "--provider", help="provider name from the config")
+    ap.add_argument("-l", "--lang", help="language of the messages (default English)")
+    ap.add_argument("-a", "--all", action="store_true",
+                    help="all changes against HEAD, not only staged ones")
+    ap.add_argument("-c", "--commit", action="store_true", help="pick a variant and commit")
+    ap.add_argument("-V", "--version", action="version", version="cmt " + __version__)
+    args = ap.parse_args(argv)
+    if args.n < 1:
+        raise CmtError("-n must be at least 1")
+
+    cfg = load_config()
+    name = args.provider or cfg["provider"]
+    if name not in cfg["providers"]:
+        raise CmtError("unknown provider '%s' (have: %s)"
+                       % (name, ", ".join(sorted(cfg["providers"]))))
+
+    stat, diff, log = collect_changes(args.all, cfg["exclude"], int(cfg["max_diff_chars"]))
+    messages = build_messages(stat, diff, log, args.n, args.lang or cfg["lang"])
+    variants = parse_variants(ask(cfg["providers"][name], messages), args.n)
+    if not variants:
+        raise CmtError("the model returned nothing usable")
+
+    if not args.commit:
+        print("\n".join(variants))
+        return 0
+
+    for i, v in enumerate(variants, 1):
+        print("%d) %s" % (i, v))
+    try:
+        pick = input("Number to commit (Enter = 1, q = cancel): ").strip() or "1"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 130
+    if not pick.isdigit() or not 1 <= int(pick) <= len(variants):
+        return 0
+    cmd = ["git", "commit", "-e", "-m", variants[int(pick) - 1]]
+    if args.all:
+        cmd.insert(2, "-a")
+    return subprocess.call(cmd)
+
+
+def main():
+    try:
+        sys.exit(run())
+    except CmtError as e:
+        print("cmt: %s" % e, file=sys.stderr)
+        sys.exit(e.code)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
