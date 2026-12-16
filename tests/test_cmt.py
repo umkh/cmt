@@ -1,4 +1,5 @@
 import http.server
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -6,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,6 +66,31 @@ class Config(unittest.TestCase):
                 f.write("{nope")
             with self.assertRaises(cmt.CmtError):
                 cmt.load_config(path, environ={})
+
+
+class SpinnerTest(unittest.TestCase):
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    def test_silent_when_not_a_terminal(self):
+        out = io.StringIO()
+        with cmt.Spinner("waiting", stream=out):
+            time.sleep(0.25)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_draws_and_erases_in_a_terminal(self):
+        out = self.Tty()
+        with cmt.Spinner("waiting", stream=out):
+            time.sleep(0.25)
+        self.assertIn("waiting 0s", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("\r\033[K"))
+
+    def test_can_be_disabled(self):
+        out = self.Tty()
+        with cmt.Spinner("waiting", stream=out, enabled=False):
+            time.sleep(0.15)
+        self.assertEqual(out.getvalue(), "")
 
 
 class FakeLLM(http.server.BaseHTTPRequestHandler):
@@ -143,6 +170,7 @@ class EndToEnd(unittest.TestCase):
         r = self.cmt("-n", "2")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["feat: add greeting", "fix: handle empty name"])
+        self.assertEqual(r.stderr, "")  # no spinner when output is captured
         req = FakeLLM.seen[0]
         self.assertEqual(req["path"], "/v1/chat/completions")
         self.assertEqual(req["auth"], "Bearer sekret")

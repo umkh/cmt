@@ -6,6 +6,7 @@
 --     variants = 3,
 --     timeout  = 180,               -- seconds to wait for the model
 --     args     = {},                -- extra flags, e.g. { "-l", "Russian" }
+--     progress = "cmt: thinking...",-- pane label while the model works; false to disable
 --   })
 --
 -- The chosen message is pasted into the prompt as `git commit -m '...'`
@@ -21,6 +22,7 @@ local defaults = {
   variants = 3,
   timeout  = 180,
   args     = {},
+  progress = "cmt: thinking...",   -- pane label while the model works; false to disable
 }
 
 local function expand(path)
@@ -41,11 +43,18 @@ local function show(title, text)
   rex.ui.pick{ title = title, items = { (text and text ~= "") and text or "(no details)" } }
 end
 
+-- Progress is shown as the label of the pane. Failures here must never break
+-- the action, hence pcall.
+local function set_label(ctx, label)
+  if not (ctx and ctx.block_id) then return end
+  pcall(rex.session.set_block_label, { block_id = ctx.block_id, label = label })
+end
+
 local function shell_quote(s)
   return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
-function M.generate(opts)
+function M.generate(opts, ctx)
   local dir = current_dir()
   if not dir then return show("cmt", "Cannot detect the directory of this pane") end
 
@@ -53,7 +62,9 @@ function M.generate(opts)
   for _, a in ipairs(opts.args) do argv[#argv + 1] = a end
 
   -- Runs on the machine of the Rex server, which is where the repository is.
+  if opts.progress then set_label(ctx, opts.progress) end
   local r, err = rex.exec(argv, { cwd = dir, timeout = opts.timeout })
+  if opts.progress then set_label(ctx, "") end
   if not r then return show("cmt failed to start", tostring(err)) end
   if not r.ok then
     if r.timed_out then return show("cmt", "The model did not answer in time") end
@@ -94,7 +105,7 @@ function M.setup(user)
     description = "Suggest commit messages for the staged changes of this pane",
     category    = "Git",
     keywords    = { "git", "commit", "ai" },
-    run         = function() return M.generate(opts) end,
+    run         = function(ctx) return M.generate(opts, ctx) end,
   }
   if opts.key then rex.bind(opts.key, "cmt") end
 end
