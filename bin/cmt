@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """cmt - commit messages from your git changes, written by an LLM.
 
-Works with any OpenAI-compatible endpoint: Ollama, LM Studio, oMLX, llama.cpp,
-vLLM, OpenAI and others. Uses only the Python standard library.
+Works with any OpenAI-compatible endpoint (Ollama, LM Studio, oMLX, llama.cpp,
+vLLM, OpenAI and others) and with command-line agents you are already signed
+in to, such as Claude Code. Uses only the Python standard library.
 
   cmt              print 3 variants for staged changes
   cmt -n 5         print 5 variants
@@ -25,11 +26,16 @@ import time
 import urllib.error
 import urllib.request
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
-# Every provider is an OpenAI-compatible /chat/completions endpoint.
-# Add your own in the config file; these are only starting points.
+# A provider is either an OpenAI-compatible /chat/completions endpoint (the
+# default) or, with "type": "command", a program that takes the prompt and
+# prints the answer. Add your own in the config file; these are starting points.
 PROVIDERS = {
+    "claude": {
+        "type": "command",
+        "command": ["claude", "-p"],
+    },
     "ollama": {
         "base_url": "http://127.0.0.1:11434/v1",
         "model": "qwen3",
@@ -128,7 +134,45 @@ def build_messages(stat, diff, log, n, lang):
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
+def ask_command(provider, messages):
+    """Run a command-line agent: the prompt goes in, the answer comes out.
+
+    The program runs as the user, with whatever sign-in it already has, so cmt
+    never sees or stores its credentials.
+    """
+    cmd = provider.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(a, str) for a in cmd):
+        raise CmtError('a command provider needs "command": ["program", "arg", ...]')
+    mode = provider.get("input", "stdin")
+    if mode not in ("stdin", "arg"):
+        raise CmtError('"input" must be "stdin" or "arg", not %r' % (mode,))
+    prompt = "\n\n".join(m["content"] for m in messages)
+    timeout = float(provider.get("timeout", 150))
+    try:
+        if mode == "arg":
+            r = subprocess.run(cmd + [prompt], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, errors="replace", timeout=timeout)
+        else:
+            r = subprocess.run(cmd, input=prompt, capture_output=True,
+                               text=True, errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        raise CmtError("command not found: %s (is it installed and on PATH?)" % cmd[0])
+    except subprocess.TimeoutExpired:
+        raise CmtError("%s did not answer in %d seconds" % (cmd[0], timeout))
+    except OSError as e:
+        raise CmtError("cannot run %s: %s" % (cmd[0], e))
+    if r.returncode != 0:
+        detail = (r.stderr.strip() or r.stdout.strip())[:300]
+        raise CmtError("%s exited with code %d: %s" % (cmd[0], r.returncode, detail))
+    return r.stdout
+
+
 def ask(provider, messages, environ=None):
+    kind = provider.get("type", "openai")
+    if kind == "command":
+        return ask_command(provider, messages)
+    if kind != "openai":
+        raise CmtError('unknown provider type %r (use "openai" or "command")' % (kind,))
     environ = os.environ if environ is None else environ
     if not provider.get("base_url") or not provider.get("model"):
         raise CmtError("provider needs both base_url and model")
@@ -211,6 +255,8 @@ def parse_variants(text, n):
         if line.startswith("```"):
             continue
         line = line.strip("`\"' ").strip()
+        if line.endswith(":"):  # "Here are three options:" from a chatty agent
+            continue
         if line and line not in out:
             out.append(line)
     return out[:n]
@@ -240,7 +286,8 @@ def run(argv=None):
     stat, diff, log = collect_changes(args.all, cfg["exclude"], int(cfg["max_diff_chars"]))
     messages = build_messages(stat, diff, log, args.n, args.lang or cfg["lang"])
     provider = cfg["providers"][name]
-    waiting = "cmt: waiting for %s (%s)" % (name, provider.get("model", "?"))
+    what = provider.get("model") or (provider.get("command") or ["?"])[0]
+    waiting = "cmt: waiting for %s (%s)" % (name, what)
     with Spinner(waiting, enabled=False if args.quiet else None):
         answer = ask(provider, messages)
     variants = parse_variants(answer, args.n)

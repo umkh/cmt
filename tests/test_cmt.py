@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -35,6 +36,10 @@ class ParseVariants(unittest.TestCase):
 
     def test_empty(self):
         self.assertEqual(cmt.parse_variants("<think>only</think>\n\n", 3), [])
+
+    def test_drops_a_chatty_preamble(self):
+        text = "Here are three commit messages:\n\nfeat: x\nfix: y"
+        self.assertEqual(cmt.parse_variants(text, 3), ["feat: x", "fix: y"])
 
 
 class Config(unittest.TestCase):
@@ -210,6 +215,59 @@ class EndToEnd(unittest.TestCase):
         r = self.cmt()
         self.assertEqual(r.returncode, 1)
         self.assertIn("HTTP 500", r.stderr)
+
+    def agent(self, body):
+        """A stand-in for a command-line agent such as `claude -p`."""
+        path = os.path.join(self.tmp.name, "agent.py")
+        with open(path, "w") as f:
+            f.write("import sys\n" + body)
+        return [sys.executable, path]
+
+    def use(self, provider):
+        path = os.path.join(self.env["XDG_CONFIG_HOME"], "cmt", "config.json")
+        with open(path, "w") as f:
+            json.dump({"provider": "agent", "providers": {"agent": provider}}, f)
+
+    def stage(self):
+        self.write("a.txt", "hello\n")
+        self.git("add", "a.txt")
+
+    def test_command_provider_gets_the_prompt_on_stdin(self):
+        seen = os.path.join(self.tmp.name, "seen.txt")
+        self.use({"type": "command", "command": self.agent(
+            "open(%r, 'w').write(sys.stdin.read())\nprint('Here you go:\\nfeat: from agent\\nfix: also agent')" % seen)})
+        self.stage()
+        r = self.cmt()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["feat: from agent", "fix: also agent"])
+        with open(seen) as f:
+            prompt = f.read()
+        self.assertIn("You write git commit messages", prompt)
+        self.assertIn("+hello", prompt)
+        self.assertEqual(FakeLLM.seen, [])
+
+    def test_command_provider_can_take_the_prompt_as_an_argument(self):
+        self.use({"type": "command", "input": "arg", "command": self.agent(
+            "assert sys.stdin.read() == ''\nprint('feat: arg ' + str('+hello' in sys.argv[-1]))")})
+        self.stage()
+        r = self.cmt()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "feat: arg True")
+
+    def test_command_provider_errors(self):
+        self.stage()
+        self.use({"type": "command", "command": ["cmt-no-such-program"]})
+        r = self.cmt()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("command not found: cmt-no-such-program", r.stderr)
+        self.use({"type": "command", "command": self.agent("sys.stderr.write('not signed in'); sys.exit(3)")})
+        r = self.cmt()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exited with code 3: not signed in", r.stderr)
+        self.use({"type": "command", "command": "claude -p"})
+        self.assertIn('needs "command"', self.cmt().stderr)
+        self.use({"type": "magic"})
+        self.assertIn("unknown provider type", self.cmt().stderr)
 
     def test_unknown_provider(self):
         r = self.cmt("-p", "nope")
