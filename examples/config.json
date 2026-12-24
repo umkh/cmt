@@ -12,6 +12,10 @@
     },
     "openai": {
       "model": "gpt-4o-mini"
+    },
+    "claude": {
+        "type": "command",
+        "command": [ "claude", "-p", "--model", "haiku" ]
     }
   }
 }
